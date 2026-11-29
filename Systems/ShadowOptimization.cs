@@ -21,26 +21,16 @@ namespace OptiTime
             "{\n" +
             "}\n";
 
-        private static readonly AccessTools.FieldRef<ChunkRenderer, ClientMain> gameRef =
-            AccessTools.FieldRefAccess<ChunkRenderer, ClientMain>("game");
-
-        private static readonly AccessTools.FieldRef<ChunkRenderer, ClientPlatformAbstract> platformRef =
-            AccessTools.FieldRefAccess<ChunkRenderer, ClientPlatformAbstract>("platform");
-
-        private static readonly AccessTools.FieldRef<ChunkRenderer, float> subPixelPaddingXRef =
-            AccessTools.FieldRefAccess<ChunkRenderer, float>("subPixelPaddingX");
-
-        private static readonly AccessTools.FieldRef<ChunkRenderer, float> subPixelPaddingYRef =
-            AccessTools.FieldRefAccess<ChunkRenderer, float>("subPixelPaddingY");
-
-        private static readonly AccessTools.FieldRef<ClientMain, EnumRenderStage> currentRenderStageRef =
-            AccessTools.FieldRefAccess<ClientMain, EnumRenderStage>("currentRenderStage");
-
-        private static readonly AccessTools.FieldRef<ClientMain, float[]> shadowMvpMatrixRef =
-            AccessTools.FieldRefAccess<ClientMain, float[]>("shadowMvpMatrix");
+        private static readonly AccessTools.FieldRef<ChunkRenderer, ClientMain> gameRef;
+        private static readonly AccessTools.FieldRef<ChunkRenderer, ClientPlatformAbstract> platformRef;
+        private static readonly AccessTools.FieldRef<ChunkRenderer, float> subPixelPaddingXRef;
+        private static readonly AccessTools.FieldRef<ChunkRenderer, float> subPixelPaddingYRef;
+        private static readonly AccessTools.FieldRef<ClientMain, EnumRenderStage> currentRenderStageRef;
+        private static readonly AccessTools.FieldRef<ClientMain, float[]> shadowMvpMatrixRef;
 
         private static readonly AccessTools.FieldRef<FrustumCulling, BlockPos> cullerPlayerPosRef;
         private static readonly MethodInfo handleIncludesMethod;
+        private static readonly bool accessorsReady;
 
         private static Action<string> logger;
         private static bool farVegetationCullEnabled;
@@ -49,8 +39,25 @@ namespace OptiTime
         private static ShaderProgram solidShadowProgram;
         private static ShaderProgram solidShadowNoWarpProgram;
 
+        public static bool IsReady => accessorsReady;
+
         static ShadowOptimization()
         {
+            try
+            {
+                gameRef = AccessTools.FieldRefAccess<ChunkRenderer, ClientMain>("game");
+                platformRef = AccessTools.FieldRefAccess<ChunkRenderer, ClientPlatformAbstract>("platform");
+                subPixelPaddingXRef = AccessTools.FieldRefAccess<ChunkRenderer, float>("subPixelPaddingX");
+                subPixelPaddingYRef = AccessTools.FieldRefAccess<ChunkRenderer, float>("subPixelPaddingY");
+                currentRenderStageRef = AccessTools.FieldRefAccess<ClientMain, EnumRenderStage>("currentRenderStage");
+                shadowMvpMatrixRef = AccessTools.FieldRefAccess<ClientMain, float[]>("shadowMvpMatrix");
+                accessorsReady = true;
+            }
+            catch
+            {
+                accessorsReady = false;
+            }
+
             try
             {
                 cullerPlayerPosRef = AccessTools.FieldRefAccess<FrustumCulling, BlockPos>("playerPos");
@@ -255,7 +262,7 @@ namespace OptiTime
 
         public static bool RenderShadow_Prefix(ChunkRenderer __instance, float dt)
         {
-            if (!farVegetationCullEnabled && !solidDepthPassEnabled)
+            if (!accessorsReady || (!farVegetationCullEnabled && !solidDepthPassEnabled))
             {
                 return true;
             }
