@@ -52,6 +52,7 @@ namespace OptiTime.Tests
         private static double uploadDurationMs;
         private static int recalcPriorityCalls;
         private static int sortCalls;
+        private static List<(int x, int y, int z)> retesselatedPositions = new List<(int, int, int)>();
 
         private readonly Harmony harmony;
 
@@ -269,6 +270,35 @@ namespace OptiTime.Tests
         }
 
         [Fact]
+        public void DelegateBinding_IsReadyAndDispatchesRetesselationWithoutDirectEngineCalls()
+        {
+            Assert.True(ChunkUploadOptimization.IsReady);
+
+            MethodInfo prefix = AccessTools.Method(typeof(ChunkUploadOptimization), nameof(ChunkUploadOptimization.OnBeforeFrame_Prefix));
+            List<CodeInstruction> instructions = PatchProcessor.GetOriginalInstructions(prefix);
+            Assert.DoesNotContain(instructions, i =>
+                i.operand is MethodBase m &&
+                (string.Equals(m.Name, "TriggerChunkRetesselated", StringComparison.Ordinal) ||
+                 string.Equals(m.Name, "AddTesselatedChunk", StringComparison.Ordinal)));
+
+            (ChunkTesselatorManager manager, ClientMain game, Queue<TesselatedChunk> prioQueue, SortableQueue<TesselatedChunk> normalQueue) = CreateManagerHarness();
+            game.eventManager = (ClientEventManager)RuntimeHelpers.GetUninitializedObject(typeof(ClientEventManager));
+            uploadDurationMs = 0.1;
+
+            prioQueue.Enqueue(CreateTesselatedChunk(64, 32, 96, vertices: 10, disposed: false));
+            ProcessPrioField.SetValue(manager, true);
+            normalQueue.EnqueueOrMerge(CreateTesselatedChunk(128, 64, 160, vertices: 10, disposed: false));
+            normalQueue.EnqueueOrMerge(CreateTesselatedChunk(160, 64, 160, vertices: 10, disposed: false));
+
+            manager.OnBeforeFrame(0.016f);
+
+            Assert.Equal(3, retesselatedPositions.Count);
+            Assert.Contains((2, 1, 3), retesselatedPositions);
+            Assert.Contains((4, 2, 5), retesselatedPositions);
+            Assert.Contains((5, 2, 5), retesselatedPositions);
+        }
+
+        [Fact]
         public void InvokeReflectionSmokeScript_ChecksCurrentSignaturesAndChunkUploadPatch()
         {
             string scriptPath = Path.Combine(FindRepositoryRoot(), "scripts", "Invoke-ReflectionSmoke.ps1");
@@ -363,12 +393,14 @@ namespace OptiTime.Tests
             MethodInfo unusedDispose = AccessTools.Method(typeof(TesselatedChunk), "UnusedDispose");
             MethodInfo recalc = AccessTools.Method(typeof(TesselatedChunk), "RecalcPriority", new[] { typeof(ClientPlayer) });
             MethodInfo sort = AccessTools.Method(typeof(SortableQueue<TesselatedChunk>), "Sort");
+            MethodInfo triggerRetess = AccessTools.Method(typeof(ClientEventManager), "TriggerChunkRetesselated", new[] { typeof(Vec3i), typeof(ClientChunk) });
 
             harmony.Patch(getChunk, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(GetChunkAtBlockPos_Prefix)));
             harmony.Patch(addTess, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(AddTesselatedChunk_Prefix)));
             harmony.Patch(unusedDispose, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(UnusedDispose_Prefix)));
             harmony.Patch(recalc, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(RecalcPriority_Prefix)));
             harmony.Patch(sort, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(Sort_Prefix)));
+            harmony.Patch(triggerRetess, prefix: new HarmonyMethod(typeof(ChunkUploadOptimizationTests), nameof(TriggerChunkRetesselated_Prefix)));
         }
 
         private void InstallOptimizationUnderTestIfPresent()
@@ -413,6 +445,7 @@ namespace OptiTime.Tests
             uploadDurationMs = 0.0;
             recalcPriorityCalls = 0;
             sortCalls = 0;
+            retesselatedPositions = new List<(int, int, int)>();
         }
 
         private static bool GetChunkAtBlockPos_Prefix(int posX, int posY, int posZ, ref ClientChunk __result)
@@ -444,6 +477,12 @@ namespace OptiTime.Tests
         {
             sortCalls++;
             return true;
+        }
+
+        private static bool TriggerChunkRetesselated_Prefix(Vec3i chunkPos)
+        {
+            retesselatedPositions.Add((chunkPos.X, chunkPos.Y, chunkPos.Z));
+            return false;
         }
 
         private static string FindRepositoryRoot()

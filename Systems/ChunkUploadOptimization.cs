@@ -48,8 +48,12 @@ namespace OptiTime
         private static readonly System.Func<ClientWorldMap, int, int, int, ClientChunk> getChunkAtBlockPos;
         private static readonly Action<TesselatedChunk, ClientPlayer> recalcPriority;
         private static readonly Action<TesselatedChunk> unusedDispose;
+        private static readonly Action<ChunkRenderer, TesselatedChunk, ClientChunk> addTesselatedChunk;
+        private static readonly Action<ClientEventManager, Vec3i, ClientChunk> triggerChunkRetesselated;
 
         private static readonly bool accessorsReady;
+
+        public static bool IsReady => accessorsReady;
 
         // Swappable timestamp source for deterministic unit tests.
         private static System.Func<long> timestampProvider = Stopwatch.GetTimestamp;
@@ -94,8 +98,20 @@ namespace OptiTime
                     typeof(TesselatedChunk),
                     "UnusedDispose",
                     Type.EmptyTypes);
+                MethodInfo addTesselatedChunkMethod = AccessTools.Method(
+                    typeof(ChunkRenderer),
+                    "AddTesselatedChunk",
+                    new[] { typeof(TesselatedChunk), typeof(ClientChunk) });
+                MethodInfo triggerChunkRetesselatedMethod = AccessTools.Method(
+                    typeof(ClientEventManager),
+                    "TriggerChunkRetesselated",
+                    new[] { typeof(Vec3i), typeof(ClientChunk) });
 
-                if (getChunkMethod != null && recalcMethod != null && unusedDisposeMethod != null)
+                if (getChunkMethod != null &&
+                    recalcMethod != null &&
+                    unusedDisposeMethod != null &&
+                    addTesselatedChunkMethod != null &&
+                    triggerChunkRetesselatedMethod != null)
                 {
                     getChunkAtBlockPos = (System.Func<ClientWorldMap, int, int, int, ClientChunk>)
                         Delegate.CreateDelegate(typeof(System.Func<ClientWorldMap, int, int, int, ClientChunk>), getChunkMethod);
@@ -103,6 +119,10 @@ namespace OptiTime
                         Delegate.CreateDelegate(typeof(Action<TesselatedChunk, ClientPlayer>), recalcMethod);
                     unusedDispose = (Action<TesselatedChunk>)
                         Delegate.CreateDelegate(typeof(Action<TesselatedChunk>), unusedDisposeMethod);
+                    addTesselatedChunk = (Action<ChunkRenderer, TesselatedChunk, ClientChunk>)
+                        Delegate.CreateDelegate(typeof(Action<ChunkRenderer, TesselatedChunk, ClientChunk>), addTesselatedChunkMethod);
+                    triggerChunkRetesselated = (Action<ClientEventManager, Vec3i, ClientChunk>)
+                        Delegate.CreateDelegate(typeof(Action<ClientEventManager, Vec3i, ClientChunk>), triggerChunkRetesselatedMethod);
                     accessorsReady = true;
                 }
             }
@@ -209,11 +229,14 @@ namespace OptiTime
                         ClientChunk chunkAtBlockPos = getChunkAtBlockPos(worldMap, posX, posY, posZ);
                         if (chunkAtBlockPos != null && !chunkAtBlockPos.Disposed)
                         {
-                            chunkRenderer.AddTesselatedChunk(tc, chunkAtBlockPos);
+                            addTesselatedChunk(chunkRenderer, tc, chunkAtBlockPos);
                             singleUploadDelay = 10;
                             uploadedVertices += vertsRef(tc);
                             tmpPos.Set(posX / 32, posY / 32, posZ / 32);
-                            eventManager?.TriggerChunkRetesselated(tmpPos, chunkAtBlockPos);
+                            if (eventManager != null)
+                            {
+                                triggerChunkRetesselated(eventManager, tmpPos, chunkAtBlockPos);
+                            }
                             uploadedAnyPrio = true;
                         }
                         else
@@ -322,10 +345,13 @@ namespace OptiTime
                     ClientChunk chunkAtBlockPos = getChunkAtBlockPos(worldMap, posX, posY, posZ);
                     if (chunkAtBlockPos != null && !chunkAtBlockPos.Disposed)
                     {
-                        chunkRenderer.AddTesselatedChunk(tc, chunkAtBlockPos);
+                        addTesselatedChunk(chunkRenderer, tc, chunkAtBlockPos);
                         uploadedVertices += vertsRef(tc);
                         tmpPos.Set(posX / 32, posY / 32, posZ / 32);
-                        eventManager?.TriggerChunkRetesselated(tmpPos, chunkAtBlockPos);
+                        if (eventManager != null)
+                        {
+                            triggerChunkRetesselated(eventManager, tmpPos, chunkAtBlockPos);
+                        }
                         uploadedAnyNormal = true;
                     }
                     else

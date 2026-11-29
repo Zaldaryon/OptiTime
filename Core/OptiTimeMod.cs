@@ -18,6 +18,9 @@ namespace OptiTime
         private bool ancestralBlissDetected = false;
         private bool coriaenderDetected = false;
         private bool optimumHostDetected = false;
+        private bool vsptHostDetected = false;
+        private bool vsptPatchedEngineDetected = false;
+        private bool vsptModDetected = false;
         private bool externalWorldShaderOverrideDetected = false;
         private bool externalBlurOverrideDetected = false;
         private bool chunkShadowMapOverrideActive = false;
@@ -130,10 +133,30 @@ namespace OptiTime
             }
 
             optimumHostDetected = OptimumCompatibility.Detect();
+            vsptHostDetected = VsptCompatibility.Detect(api);
+            vsptPatchedEngineDetected = VsptCompatibility.IsPatchedEngine;
+            vsptModDetected = VsptCompatibility.IsModLoaded;
 
             ancestralBlissDetected = api.ModLoader.IsModEnabled("ancestralblissshaders") || 
                                      api.ModLoader.IsModEnabled("volumetricshadingrefreshed");
             coriaenderDetected = api.ModLoader.IsModEnabled("coriaendershaders");
+        }
+
+        private bool IsPatchedHost => optimumHostDetected || vsptHostDetected;
+
+        private bool CanPatchHostMethod(System.Reflection.MethodBase method)
+        {
+            return method != null &&
+                (!IsPatchedHost || OptimumOwnership.IsVanillaBody(method, GameVersion.ShortGameVersion));
+        }
+
+        private void ResetShaderOverrideFlags()
+        {
+            chunkShadowMapOverrideActive = false;
+            chunkOpaqueOverrideActive = false;
+            chunkTopSoilOverrideActive = false;
+            chunkLiquidOverrideActive = false;
+            finalShaderOverrideActive = false;
         }
 
         public override void AssetsLoaded(ICoreAPI api)
@@ -150,6 +173,13 @@ namespace OptiTime
             if (config == null)
                 config = OptiTimeConfig.Load(clientApi);
 
+            if (vsptHostDetected)
+            {
+                ResetShaderOverrideFlags();
+                TryDisableOptiTimeShaders(clientApi, "VSPT", OptiTimeShaderPaths);
+                return;
+            }
+
             if (optimumHostDetected)
             {
                 ApplyOptimumShaderPolicy(clientApi);
@@ -159,8 +189,7 @@ namespace OptiTime
             if (!config.ShaderOptimizations || ancestralBlissDetected)
             {
                 string reason = ancestralBlissDetected ? "Ancestral Bliss" : "config";
-                chunkShadowMapOverrideActive = false;
-                chunkOpaqueOverrideActive = false;
+                ResetShaderOverrideFlags();
                 TryDisableOptiTimeShaders(clientApi, reason, OptiTimeShaderPaths);
             }
             else
@@ -287,6 +316,8 @@ namespace OptiTime
 
             if (optimumHostDetected)
                 ApplyOptimumPolicy(api);
+            if (vsptHostDetected)
+                ApplyVsptPolicy(api);
 
             config.Save(api);
             ProfilingHelper.Initialize(api, config.EnableProfiling);
@@ -305,7 +336,9 @@ namespace OptiTime
             {
                 var hasTranslation = AccessTools.Method(typeof(TranslationService), nameof(TranslationService.HasTranslation),
                     new[] { typeof(string), typeof(bool), typeof(bool) });
-                if (hasTranslation != null)
+                if (hasTranslation != null &&
+                    !HasAnyConflictingPatches(hasTranslation) &&
+                    CanPatchHostMethod(hasTranslation))
                 {
                     harmony.Patch(hasTranslation,
                         transpiler: new HarmonyMethod(typeof(TranslationServicePatch), nameof(TranslationServicePatch.Transpile)));
@@ -325,7 +358,7 @@ namespace OptiTime
                     new Type[] { typeof(IWorldAccessor) });
                 if (creativeSearchTarget != null &&
                     !HasAnyConflictingPatches(creativeSearchTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(creativeSearchTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(creativeSearchTarget))
                 {
                     harmony.Patch(creativeSearchTarget,
                         prefix: new HarmonyMethod(typeof(SafeCatalogIsolation), nameof(SafeCatalogIsolation.CreateSearchCache_Prefix)));
@@ -342,7 +375,7 @@ namespace OptiTime
                 var handbookPagesTarget = AccessTools.Method("Vintagestory.GameContent.ModSystemSurvivalHandbook:onCreatePagesAsync");
                 if (handbookPagesTarget != null &&
                     !HasAnyConflictingPatches(handbookPagesTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(handbookPagesTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(handbookPagesTarget))
                 {
                     harmony.Patch(handbookPagesTarget,
                         transpiler: new HarmonyMethod(typeof(SafeCatalogIsolation), nameof(SafeCatalogIsolation.TranspileCreatePagesAsync)));
@@ -358,9 +391,20 @@ namespace OptiTime
             {
                 var chunkUploadTarget = AccessTools.Method("Vintagestory.Client.NoObf.ChunkTesselatorManager:OnBeforeFrame",
                     new Type[] { typeof(float) });
-                if (chunkUploadTarget != null &&
+                if (!ChunkUploadOptimization.IsReady)
+                {
+                    if (IsPatchedHost)
+                    {
+                        api.Logger.Notification("[OptiTime] Chunk upload optimization skipped: engine chunk methods are modified by the patched host.");
+                    }
+                    else
+                    {
+                        api.Logger.Warning("[OptiTime] Chunk upload optimization skipped: required engine methods are unavailable or modified.");
+                    }
+                }
+                else if (chunkUploadTarget != null &&
                     !HasAnyConflictingPatches(chunkUploadTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(chunkUploadTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(chunkUploadTarget))
                 {
                     harmony.Patch(chunkUploadTarget,
                         prefix: new HarmonyMethod(typeof(ChunkUploadOptimization), nameof(ChunkUploadOptimization.OnBeforeFrame_Prefix)));
@@ -381,7 +425,7 @@ namespace OptiTime
                         new Type[] { typeof(Vintagestory.API.MathTools.Sphere), typeof(bool), typeof(int) });
                     if (frustumRangeTarget != null &&
                         !HasAnyConflictingPatches(frustumRangeTarget) &&
-                        (!optimumHostDetected || OptimumOwnership.IsVanillaBody(frustumRangeTarget, GameVersion.ShortGameVersion)))
+                        CanPatchHostMethod(frustumRangeTarget))
                     {
                         FrustumCullingOptimization.SetClientActive(true);
                         harmony.Patch(frustumRangeTarget,
@@ -395,7 +439,7 @@ namespace OptiTime
                     api.Logger.Warning("[OptiTime] Frustum range-first culling optimization failed: " + ex.Message);
                 }
 
-                if (config.ShaderOptimizations && !ancestralBlissDetected)
+                if (config.ShaderOptimizations && !ancestralBlissDetected && !vsptHostDetected)
                 {
                     try
                     {
@@ -409,9 +453,8 @@ namespace OptiTime
                             loadFboTarget != null &&
                             !HasAnyConflictingPatches(setupFboTarget) &&
                             !HasAnyConflictingPatches(loadFboTarget) &&
-                            (!optimumHostDetected ||
-                             (OptimumOwnership.IsVanillaBody(setupFboTarget, GameVersion.ShortGameVersion) &&
-                              OptimumOwnership.IsVanillaBody(loadFboTarget, GameVersion.ShortGameVersion))))
+                            CanPatchHostMethod(setupFboTarget) &&
+                            CanPatchHostMethod(loadFboTarget))
                         {
                             BloomFramebufferOptimization.Configure(true, api.Logger);
                             harmony.Patch(setupFboTarget,
@@ -436,7 +479,7 @@ namespace OptiTime
                         new Type[] { typeof(float), typeof(EnumRenderStage) });
                     bool animRendererReady = animRendererTarget != null &&
                         !HasAnyConflictingPatches(animRendererTarget) &&
-                        (!optimumHostDetected || OptimumOwnership.IsVanillaBody(animRendererTarget, GameVersion.ShortGameVersion));
+                        CanPatchHostMethod(animRendererTarget);
 
                     var animRendererInitTarget = AccessTools.Method(
                         "Vintagestory.API.Common.AnimatableRenderer:mainThreadInit",
@@ -448,9 +491,8 @@ namespace OptiTime
                         animRendererInitTarget != null && animRendererDisposeTarget != null &&
                         !HasAnyConflictingPatches(animRendererInitTarget) &&
                         !HasAnyConflictingPatches(animRendererDisposeTarget) &&
-                        (!optimumHostDetected ||
-                            (OptimumOwnership.IsVanillaBody(animRendererInitTarget, GameVersion.ShortGameVersion) &&
-                             OptimumOwnership.IsVanillaBody(animRendererDisposeTarget, GameVersion.ShortGameVersion)));
+                        CanPatchHostMethod(animRendererInitTarget) &&
+                        CanPatchHostMethod(animRendererDisposeTarget);
 
                     var animUtilRenderTarget = AccessTools.Method(
                         "Vintagestory.API.Common.AnimationUtil:OnRenderFrame",
@@ -465,10 +507,9 @@ namespace OptiTime
                         !HasAnyConflictingPatches(animUtilRenderTarget) &&
                         !HasAnyConflictingPatches(animUtilStartTarget) &&
                         !HasAnyConflictingPatches(animUtilDisposeTarget) &&
-                        (!optimumHostDetected ||
-                            (OptimumOwnership.IsVanillaBody(animUtilRenderTarget, GameVersion.ShortGameVersion) &&
-                             OptimumOwnership.IsVanillaBody(animUtilStartTarget, GameVersion.ShortGameVersion) &&
-                             OptimumOwnership.IsVanillaBody(animUtilDisposeTarget, GameVersion.ShortGameVersion)));
+                        CanPatchHostMethod(animUtilRenderTarget) &&
+                        CanPatchHostMethod(animUtilStartTarget) &&
+                        CanPatchHostMethod(animUtilDisposeTarget);
 
                     if (animRendererReady || animUtilReady)
                     {
@@ -515,57 +556,59 @@ namespace OptiTime
                     api.Logger.Warning("[OptiTime] Animatable optimization failed: " + ex.Message);
                 }
 
-                try
+                if (!vsptHostDetected)
                 {
-                    var sunMoonRenderTarget = AccessTools.Method(
-                        "Vintagestory.Client.NoObf.SystemRenderSunMoon:OnRenderFrame3D",
-                        new Type[] { typeof(float) });
-                    var sunMoonPostTarget = AccessTools.Method(
-                        "Vintagestory.Client.NoObf.SystemRenderSunMoon:OnRenderFrame3DPost",
-                        new Type[] { typeof(float) });
-                    var sunMoonDisposeTarget = AccessTools.Method(
-                        "Vintagestory.Client.NoObf.SystemRenderSunMoon:Dispose",
-                        new Type[] { typeof(Vintagestory.Client.NoObf.ClientMain) });
-
-                    bool sunMoonRenderReady = sunMoonRenderTarget != null &&
-                        !HasAnyConflictingPatches(sunMoonRenderTarget) &&
-                        (!optimumHostDetected || OptimumOwnership.IsVanillaBody(sunMoonRenderTarget, GameVersion.ShortGameVersion));
-
-                    bool sunMoonPostReady = sunMoonPostTarget != null && sunMoonDisposeTarget != null &&
-                        !HasAnyConflictingPatches(sunMoonPostTarget) &&
-                        !HasAnyConflictingPatches(sunMoonDisposeTarget) &&
-                        (!optimumHostDetected ||
-                            (OptimumOwnership.IsVanillaBody(sunMoonPostTarget, GameVersion.ShortGameVersion) &&
-                             OptimumOwnership.IsVanillaBody(sunMoonDisposeTarget, GameVersion.ShortGameVersion)));
-
-                    if (sunMoonRenderReady || sunMoonPostReady)
+                    try
                     {
-                        SunMoonOptimization.SetClientActive(true);
-                    }
+                        var sunMoonRenderTarget = AccessTools.Method(
+                            "Vintagestory.Client.NoObf.SystemRenderSunMoon:OnRenderFrame3D",
+                            new Type[] { typeof(float) });
+                        var sunMoonPostTarget = AccessTools.Method(
+                            "Vintagestory.Client.NoObf.SystemRenderSunMoon:OnRenderFrame3DPost",
+                            new Type[] { typeof(float) });
+                        var sunMoonDisposeTarget = AccessTools.Method(
+                            "Vintagestory.Client.NoObf.SystemRenderSunMoon:Dispose",
+                            new Type[] { typeof(Vintagestory.Client.NoObf.ClientMain) });
 
-                    if (sunMoonRenderReady)
-                    {
-                        harmony.Patch(sunMoonRenderTarget,
-                            prefix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.OnRenderFrame3D_Prefix)));
-                    }
+                        bool sunMoonRenderReady = sunMoonRenderTarget != null &&
+                            !HasAnyConflictingPatches(sunMoonRenderTarget) &&
+                            CanPatchHostMethod(sunMoonRenderTarget);
 
-                    if (sunMoonPostReady)
-                    {
-                        harmony.Patch(sunMoonPostTarget,
-                            prefix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.OnRenderFrame3DPost_Prefix)));
-                        harmony.Patch(sunMoonDisposeTarget,
-                            postfix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.Dispose_Postfix)));
-                    }
+                        bool sunMoonPostReady = sunMoonPostTarget != null && sunMoonDisposeTarget != null &&
+                            !HasAnyConflictingPatches(sunMoonPostTarget) &&
+                            !HasAnyConflictingPatches(sunMoonDisposeTarget) &&
+                            CanPatchHostMethod(sunMoonPostTarget) &&
+                            CanPatchHostMethod(sunMoonDisposeTarget);
 
-                    if (sunMoonRenderReady || sunMoonPostReady)
-                    {
-                        api.Logger.Notification("[OptiTime] Sun/moon occlusion query ring and scratch optimization loaded");
+                        if (sunMoonRenderReady || sunMoonPostReady)
+                        {
+                            SunMoonOptimization.SetClientActive(true);
+                        }
+
+                        if (sunMoonRenderReady)
+                        {
+                            harmony.Patch(sunMoonRenderTarget,
+                                prefix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.OnRenderFrame3D_Prefix)));
+                        }
+
+                        if (sunMoonPostReady)
+                        {
+                            harmony.Patch(sunMoonPostTarget,
+                                prefix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.OnRenderFrame3DPost_Prefix)));
+                            harmony.Patch(sunMoonDisposeTarget,
+                                postfix: new HarmonyMethod(typeof(SunMoonOptimization), nameof(SunMoonOptimization.Dispose_Postfix)));
+                        }
+
+                        if (sunMoonRenderReady || sunMoonPostReady)
+                        {
+                            api.Logger.Notification("[OptiTime] Sun/moon occlusion query ring and scratch optimization loaded");
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    SunMoonOptimization.Cleanup();
-                    api.Logger.Warning("[OptiTime] Sun/moon optimization failed: " + ex.Message);
+                    catch (Exception ex)
+                    {
+                        SunMoonOptimization.Cleanup();
+                        api.Logger.Warning("[OptiTime] Sun/moon optimization failed: " + ex.Message);
+                    }
                 }
 
                 try
@@ -594,9 +637,8 @@ namespace OptiTime
                         getItemRenderInfoTarget != null &&
                         !HasAnyConflictingPatches(renderItemstackTarget) &&
                         !HasAnyForeignPatches(getItemRenderInfoTarget) &&
-                        (!optimumHostDetected ||
-                            (OptimumOwnership.IsVanillaBody(renderItemstackTarget, GameVersion.ShortGameVersion) &&
-                             OptimumOwnership.IsVanillaBody(getItemRenderInfoTarget, GameVersion.ShortGameVersion))))
+                        CanPatchHostMethod(renderItemstackTarget) &&
+                        CanPatchHostMethod(getItemRenderInfoTarget))
                     {
                         GuiItemRenderInfoOptimization.ResetTranspilerApplied();
                         harmony.Patch(
@@ -630,7 +672,7 @@ namespace OptiTime
             try
             {
                 var onNewFrame = AccessTools.Method("Vintagestory.Client.ScreenManager:OnNewFrame", new Type[] { typeof(float) });
-                if (onNewFrame != null)
+                if (onNewFrame != null && CanPatchHostMethod(onNewFrame))
                 {
                     if (config.BackgroundFpsLimiterEnabled && HasAnyConflictingPatches(onNewFrame))
                     {
@@ -1037,13 +1079,16 @@ namespace OptiTime
                 config.ShaderOptimizations &&
                 !ancestralBlissDetected &&
                 !coriaenderDetected &&
-                !optimumHostDetected;
+                !IsPatchedHost;
 
-            if (config.ShadowFarVegetationCullEnabled || wantSolidShadowDepthPass)
+            if ((config.ShadowFarVegetationCullEnabled || wantSolidShadowDepthPass) && !vsptHostDetected)
             {
                 try
                 {
                     ShadowOptimization.SetLogger(msg => api.Logger.Warning(msg));
+                    if (!ShadowOptimization.IsReady)
+                        throw new InvalidOperationException("ShadowOptimization field accessors unavailable");
+
                     var renderShadow = AccessTools.Method("Vintagestory.Client.NoObf.ChunkRenderer:RenderShadow", new Type[] { typeof(float) });
                     if (renderShadow == null)
                         throw new InvalidOperationException("ChunkRenderer.RenderShadow not found");
@@ -1051,11 +1096,12 @@ namespace OptiTime
                     bool canPatchShadow;
                     if (config.ShadowFarVegetationCullEnabled)
                     {
-                        canPatchShadow = !DisableIfConflictingPatches(api, nameof(OptiTimeConfig.ShadowFarVegetationCullEnabled), "Shadow far vegetation cull", renderShadow);
+                        canPatchShadow = CanPatchHostMethod(renderShadow) &&
+                            !DisableIfConflictingPatches(api, nameof(OptiTimeConfig.ShadowFarVegetationCullEnabled), "Shadow far vegetation cull", renderShadow);
                     }
                     else
                     {
-                        canPatchShadow = !HasAnyConflictingPatches(renderShadow);
+                        canPatchShadow = CanPatchHostMethod(renderShadow) && !HasAnyConflictingPatches(renderShadow);
                         if (!canPatchShadow)
                             api.Logger.Warning("[OptiTime] Solid shadow depth pass skipped: conflicting patch detected on ChunkRenderer.RenderShadow");
                     }
@@ -1073,7 +1119,7 @@ namespace OptiTime
                             new Type[] { typeof(EnumFrustumCullMode), typeof(FrustumCulling) });
                         if (isVisibleTarget != null &&
                             !HasAnyConflictingPatches(isVisibleTarget) &&
-                            (!optimumHostDetected || OptimumOwnership.IsVanillaBody(isVisibleTarget, GameVersion.ShortGameVersion)))
+                            CanPatchHostMethod(isVisibleTarget))
                         {
                             harmony.Patch(isVisibleTarget,
                                 postfix: new HarmonyMethod(typeof(ShadowOptimization), nameof(ShadowOptimization.IsVisible_Postfix)));
@@ -1101,25 +1147,28 @@ namespace OptiTime
             }
 
             // Skip redundant Primary FBO bounce between ShadowFar and ShadowNear when ShadowQuality > 1.
-            try
+            if (!vsptHostDetected)
             {
-                var shadowFarDoneTarget = AccessTools.Method(
-                    "Vintagestory.Client.NoObf.SystemRenderShadowMap:OnRenderShadowFarDone",
-                    new Type[] { typeof(float) });
-                if (shadowFarDoneTarget != null &&
-                    !HasAnyConflictingPatches(shadowFarDoneTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(shadowFarDoneTarget, GameVersion.ShortGameVersion)))
+                try
                 {
-                    ShadowPassTransitionOptimization.Configure(true);
-                    harmony.Patch(shadowFarDoneTarget,
-                        prefix: new HarmonyMethod(typeof(ShadowPassTransitionOptimization), nameof(ShadowPassTransitionOptimization.OnRenderShadowFarDone_Prefix)));
-                    api.Logger.Notification("[OptiTime] Shadow cascade transition optimization loaded");
+                    var shadowFarDoneTarget = AccessTools.Method(
+                        "Vintagestory.Client.NoObf.SystemRenderShadowMap:OnRenderShadowFarDone",
+                        new Type[] { typeof(float) });
+                    if (shadowFarDoneTarget != null &&
+                        !HasAnyConflictingPatches(shadowFarDoneTarget) &&
+                        CanPatchHostMethod(shadowFarDoneTarget))
+                    {
+                        ShadowPassTransitionOptimization.Configure(true);
+                        harmony.Patch(shadowFarDoneTarget,
+                            prefix: new HarmonyMethod(typeof(ShadowPassTransitionOptimization), nameof(ShadowPassTransitionOptimization.OnRenderShadowFarDone_Prefix)));
+                        api.Logger.Notification("[OptiTime] Shadow cascade transition optimization loaded");
+                    }
                 }
-            }
-            catch (Exception ex)
-            {
-                ShadowPassTransitionOptimization.Cleanup();
-                api.Logger.Warning("[OptiTime] Shadow cascade transition optimization failed: " + ex.Message);
+                catch (Exception ex)
+                {
+                    ShadowPassTransitionOptimization.Cleanup();
+                    api.Logger.Warning("[OptiTime] Shadow cascade transition optimization failed: " + ex.Message);
+                }
             }
 
             // Compile-time lean chunkopaque shader variants stripping unused sky/effect/underwater paths.
@@ -1129,7 +1178,7 @@ namespace OptiTime
                 config.ShaderOptimizations &&
                 !ancestralBlissDetected &&
                 !coriaenderDetected &&
-                !optimumHostDetected;
+                !IsPatchedHost;
             if (wantLeanOpaque)
             {
                 try
@@ -1143,7 +1192,9 @@ namespace OptiTime
                     if (opaqueMethod != null &&
                         beforeMethod != null &&
                         !HasAnyConflictingPatches(opaqueMethod) &&
-                        !HasAnyConflictingPatches(beforeMethod))
+                        !HasAnyConflictingPatches(beforeMethod) &&
+                        CanPatchHostMethod(opaqueMethod) &&
+                        CanPatchHostMethod(beforeMethod))
                     {
                         OpaqueShaderOptimization.Configure(true, api.Logger, enableTopSoil: chunkTopSoilOverrideActive);
                         harmony.Patch(beforeMethod,
@@ -1180,7 +1231,7 @@ namespace OptiTime
                 config.ShaderOptimizations &&
                 !ancestralBlissDetected &&
                 !coriaenderDetected &&
-                !optimumHostDetected;
+                !IsPatchedHost;
             if (wantLeanLiquid)
             {
                 try
@@ -1188,7 +1239,9 @@ namespace OptiTime
                     var oitMethod = AccessTools.Method(
                         "Vintagestory.Client.NoObf.ChunkRenderer:RenderOIT",
                         new Type[] { typeof(float) });
-                    if (oitMethod != null && !HasAnyConflictingPatches(oitMethod))
+                    if (oitMethod != null &&
+                        !HasAnyConflictingPatches(oitMethod) &&
+                        CanPatchHostMethod(oitMethod))
                     {
                         LiquidShaderOptimization.Configure(true, api.Logger);
                         harmony.Patch(oitMethod,
@@ -1213,8 +1266,8 @@ namespace OptiTime
                 config.ShaderOptimizations &&
                 !ancestralBlissDetected &&
                 !coriaenderDetected &&
-                !optimumHostDetected;
-            if (config.ShaderOptimizations && !ancestralBlissDetected && !coriaenderDetected && !externalWorldShaderOverrideDetected)
+                !IsPatchedHost;
+            if (config.ShaderOptimizations && !ancestralBlissDetected && !coriaenderDetected && !externalWorldShaderOverrideDetected && !vsptHostDetected)
             {
                 try
                 {
@@ -1227,10 +1280,11 @@ namespace OptiTime
                     bool canPatchLuma = finalShaderOverrideActive &&
                         setupFboTarget != null &&
                         !HasAnyConflictingPatches(setupFboTarget) &&
-                        (!optimumHostDetected || OptimumOwnership.IsVanillaBody(setupFboTarget, GameVersion.ShortGameVersion));
+                        CanPatchHostMethod(setupFboTarget);
                     bool canPatchFinal = wantLeanFinal &&
                         finalTarget != null &&
-                        !HasAnyConflictingPatches(finalTarget);
+                        !HasAnyConflictingPatches(finalTarget) &&
+                        CanPatchHostMethod(finalTarget);
 
                     if (canPatchLuma || canPatchFinal)
                     {
@@ -1294,7 +1348,7 @@ namespace OptiTime
                     new Type[] { typeof(double), typeof(double), typeof(double) });
                 if (glTranslateTarget != null &&
                     !HasAnyConflictingPatches(glTranslateTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(glTranslateTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(glTranslateTarget))
                 {
                     harmony.Patch(glTranslateTarget,
                         prefix: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.GlTranslate_Prefix)));
@@ -1307,47 +1361,50 @@ namespace OptiTime
                     new Type[] { typeof(float) });
                 if (animClientFrameTarget != null &&
                     !HasAnyConflictingPatches(animClientFrameTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(animClientFrameTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(animClientFrameTarget))
                 {
                     harmony.Patch(animClientFrameTarget,
                         transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.AnimationManagerOnClientFrame_Transpiler)));
                     allocPatches++;
                 }
 
-                var clearFboTarget = AccessTools.Method(
-                    "Vintagestory.Client.NoObf.ClientPlatformWindows:ClearFrameBuffer",
-                    new Type[] { typeof(EnumFrameBuffer) });
-                if (clearFboTarget != null &&
-                    !HasAnyConflictingPatches(clearFboTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(clearFboTarget, GameVersion.ShortGameVersion)))
+                if (!vsptHostDetected)
                 {
-                    harmony.Patch(clearFboTarget,
-                        prefix: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.ClearFrameBuffer_Prefix)));
-                    allocPatches++;
-                }
+                    var clearFboTarget = AccessTools.Method(
+                        "Vintagestory.Client.NoObf.ClientPlatformWindows:ClearFrameBuffer",
+                        new Type[] { typeof(EnumFrameBuffer) });
+                    if (clearFboTarget != null &&
+                        !HasAnyConflictingPatches(clearFboTarget) &&
+                        CanPatchHostMethod(clearFboTarget))
+                    {
+                        harmony.Patch(clearFboTarget,
+                            prefix: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.ClearFrameBuffer_Prefix)));
+                        allocPatches++;
+                    }
 
-                var renderPostClearTarget = AccessTools.Method(
-                    "Vintagestory.Client.NoObf.ClientPlatformWindows:RenderPostprocessingEffects",
-                    new Type[] { typeof(float[]) });
-                if (renderPostClearTarget != null &&
-                    !HasAnyConflictingPatches(renderPostClearTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(renderPostClearTarget, GameVersion.ShortGameVersion)))
-                {
-                    harmony.Patch(renderPostClearTarget,
-                        transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.RenderPostprocessingEffectsClear_Transpiler)));
-                    allocPatches++;
-                }
+                    var renderPostClearTarget = AccessTools.Method(
+                        "Vintagestory.Client.NoObf.ClientPlatformWindows:RenderPostprocessingEffects",
+                        new Type[] { typeof(float[]) });
+                    if (renderPostClearTarget != null &&
+                        !HasAnyConflictingPatches(renderPostClearTarget) &&
+                        CanPatchHostMethod(renderPostClearTarget))
+                    {
+                        harmony.Patch(renderPostClearTarget,
+                            transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.RenderPostprocessingEffectsClear_Transpiler)));
+                        allocPatches++;
+                    }
 
-                var renderFinalTarget = AccessTools.Method(
-                    "Vintagestory.Client.NoObf.ClientPlatformWindows:RenderFinalComposition",
-                    Type.EmptyTypes);
-                if (renderFinalTarget != null &&
-                    !HasAnyConflictingPatches(renderFinalTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(renderFinalTarget, GameVersion.ShortGameVersion)))
-                {
-                    harmony.Patch(renderFinalTarget,
-                        transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.RenderFinalComposition_Transpiler)));
-                    allocPatches++;
+                    var renderFinalTarget = AccessTools.Method(
+                        "Vintagestory.Client.NoObf.ClientPlatformWindows:RenderFinalComposition",
+                        Type.EmptyTypes);
+                    if (renderFinalTarget != null &&
+                        !HasAnyConflictingPatches(renderFinalTarget) &&
+                        CanPatchHostMethod(renderFinalTarget))
+                    {
+                        harmony.Patch(renderFinalTarget,
+                            transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.RenderFinalComposition_Transpiler)));
+                        allocPatches++;
+                    }
                 }
 
                 var loadModelMatrixTarget = AccessTools.Method(
@@ -1355,23 +1412,26 @@ namespace OptiTime
                     new Type[] { typeof(Entity), typeof(float), typeof(bool) });
                 if (loadModelMatrixTarget != null &&
                     !HasAnyConflictingPatches(loadModelMatrixTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(loadModelMatrixTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(loadModelMatrixTarget))
                 {
                     harmony.Patch(loadModelMatrixTarget,
                         transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.LoadModelMatrix_Transpiler)));
                     allocPatches++;
                 }
 
-                var loadFbTranspTarget = AccessTools.Method(
-                    "Vintagestory.Client.NoObf.ClientPlatformWindows:LoadFrameBuffer",
-                    new Type[] { typeof(EnumFrameBuffer) });
-                if (loadFbTranspTarget != null &&
-                    !HasAnyConflictingPatches(loadFbTranspTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(loadFbTranspTarget, GameVersion.ShortGameVersion)))
+                if (!vsptHostDetected)
                 {
-                    harmony.Patch(loadFbTranspTarget,
-                        transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.LoadFrameBufferTransparent_Transpiler)));
-                    allocPatches++;
+                    var loadFbTranspTarget = AccessTools.Method(
+                        "Vintagestory.Client.NoObf.ClientPlatformWindows:LoadFrameBuffer",
+                        new Type[] { typeof(EnumFrameBuffer) });
+                    if (loadFbTranspTarget != null &&
+                        !HasAnyConflictingPatches(loadFbTranspTarget) &&
+                        CanPatchHostMethod(loadFbTranspTarget))
+                    {
+                        harmony.Patch(loadFbTranspTarget,
+                            transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.LoadFrameBufferTransparent_Transpiler)));
+                        allocPatches++;
+                    }
                 }
 
                 var triggerStageTarget = AccessTools.Method(
@@ -1379,7 +1439,7 @@ namespace OptiTime
                     new Type[] { typeof(EnumRenderStage), typeof(float) });
                 if (triggerStageTarget != null &&
                     !HasAnyConflictingPatches(triggerStageTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(triggerStageTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(triggerStageTarget))
                 {
                     harmony.Patch(triggerStageTarget,
                         transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.TriggerRenderStage_Transpiler)));
@@ -1392,7 +1452,7 @@ namespace OptiTime
                     new Type[] { typeof(Vintagestory.API.MathTools.BlockPos), typeof(double[]), typeof(double[]) });
                 if (calcFrustumTarget != null &&
                     !HasAnyConflictingPatches(calcFrustumTarget) &&
-                    (!optimumHostDetected || OptimumOwnership.IsVanillaBody(calcFrustumTarget, GameVersion.ShortGameVersion)))
+                    CanPatchHostMethod(calcFrustumTarget))
                 {
                     harmony.Patch(calcFrustumTarget,
                         transpiler: new HarmonyMethod(typeof(RenderLoopAllocationOptimization), nameof(RenderLoopAllocationOptimization.CalcFrustumEquations_Transpiler)));
@@ -1470,6 +1530,8 @@ namespace OptiTime
 
             if (optimumHostDetected)
                 AuditOptimumPatches(api);
+            else if (vsptHostDetected)
+                AuditOptimumPatches(api, "VSPT");
 
             api.Event.LevelFinalize += OnLevelFinalize;
             api.Event.LeaveWorld += OnLeaveWorld;
@@ -1641,7 +1703,13 @@ namespace OptiTime
                 if (onRenderShadows == null)
                     throw new InvalidOperationException("SystemRenderEntities.OnRenderFrameShadows not found");
 
-                if (optimumHostDetected && !OptimumOwnership.IsVanillaBody(onRenderShadows, GameVersion.ShortGameVersion))
+                if (vsptHostDetected)
+                {
+                    api.Logger.Notification("[OptiTime] Entity shadow distance cull skipped: VSPT compatibility mode.");
+                    return;
+                }
+
+                if (!CanPatchHostMethod(onRenderShadows))
                 {
                     api.Logger.Notification("[OptiTime] Entity shadow distance cull skipped: target is not a vanilla body.");
                     return;
@@ -2166,20 +2234,100 @@ namespace OptiTime
                 ancestralBlissDetected = false;
                 coriaenderDetected = false;
                 optimumHostDetected = false;
+                vsptHostDetected = false;
+                vsptPatchedEngineDetected = false;
+                vsptModDetected = false;
+                VsptCompatibility.Reset();
                 externalWorldShaderOverrideDetected = false;
                 externalBlurOverrideDetected = false;
-                chunkShadowMapOverrideActive = false;
-                chunkOpaqueOverrideActive = false;
+                ResetShaderOverrideFlags();
                 runtimeUnsupported = false;
                 harmony = null;
                 guiItemRenderTarget = null;
                 guiItemRenderInfoTarget = null;
                 renderShadowTarget = null;
+                renderOpaqueTarget = null;
+                onRenderBeforeTarget = null;
+                renderOitTarget = null;
+                lumaFinalTarget = null;
                 config = null;
                 Config = null;
                 staticCapi = null;
                 capi = null;
             }
+        }
+
+        /// <summary>
+        /// VSPT rewrites VintagestoryLib.dll on disk and alters chunk, shader, FBO, and entity render hooks.
+        /// Keep only optimizations whose target methods are still vanilla bodies, and disable OptiTime OpenGL
+        /// shader/FBO overrides for this session only so OptiTime.json stays untouched.
+        /// </summary>
+        private void ApplyVsptPolicy(ICoreClientAPI api)
+        {
+            string gameVersion = GameVersion.ShortGameVersion;
+            const string reason = "VSPT compatibility mode";
+            int yielded = 0;
+            var kept = new List<string>();
+
+            try
+            {
+                config.ForceOffForSession(nameof(OptiTimeConfig.ShaderOptimizations), reason);
+                config.ForceOffForSession(nameof(OptiTimeConfig.BlurOptimizationEnabled), reason);
+
+                if (config.ShadowFarVegetationCullEnabled)
+                {
+                    config.ForceOffForSession(nameof(OptiTimeConfig.ShadowFarVegetationCullEnabled), reason);
+                    yielded++;
+                }
+
+                if (config.EntityShadowDistanceCullEnabled)
+                {
+                    config.ForceOffForSession(nameof(OptiTimeConfig.EntityShadowDistanceCullEnabled), reason);
+                    yielded++;
+                }
+
+                foreach (OptimumOwnership.Feature feature in OptimumOwnership.Features)
+                {
+                    if (!config.GetOptimizationValue(feature.OptimizationName))
+                        continue;
+
+                    string cause = OptimumOwnership.YieldReason(feature, gameVersion, null);
+                    if (cause == null)
+                    {
+                        kept.Add(feature.OptimizationName);
+                        continue;
+                    }
+
+                    config.ForceOffForSession(feature.OptimizationName, reason);
+                    yielded++;
+                    api.Logger.Notification("[OptiTime] {0} yields to VSPT: {1}.", feature.OptimizationName, cause);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Fail closed: when the checks cannot finish, nothing that could patch next to VSPT stays on.
+                api.Logger.Warning("[OptiTime] The VSPT compatibility check failed ({0}). Every optimization is switched off for this session.", ex.Message);
+                config.ForceOffForSession(nameof(OptiTimeConfig.ShaderOptimizations), reason);
+                config.ForceOffForSession(nameof(OptiTimeConfig.BlurOptimizationEnabled), reason);
+                foreach (OptimumOwnership.Feature feature in OptimumOwnership.Features)
+                {
+                    if (config.GetOptimizationValue(feature.OptimizationName))
+                    {
+                        config.ForceOffForSession(feature.OptimizationName, reason);
+                        yielded++;
+                    }
+                }
+
+                kept.Clear();
+            }
+
+            string mode = (vsptModDetected && vsptPatchedEngineDetected)
+                ? "VSPT mod and patched VintagestoryLib.dll detected"
+                : (vsptPatchedEngineDetected
+                    ? "VSPT-patched VintagestoryLib.dll detected (vspt mod not loaded)"
+                    : "VSPT mod detected");
+            api.Logger.Notification("[OptiTime] {0} (game {1}). OpenGL shaders disabled and {2} optimization(s) yield for this session, {3} stay active. OptiTime.json is left unchanged.",
+                mode, gameVersion, yielded, kept.Count);
         }
 
         /// <summary>
@@ -2415,7 +2563,7 @@ namespace OptiTime
         /// has to be a vanilla body when Optimum is the host. Anything else is unpatched and logged, which
         /// also catches a patch site the feature table does not know about.
         /// </summary>
-        private void AuditOptimumPatches(ICoreClientAPI api)
+        private void AuditOptimumPatches(ICoreClientAPI api, string hostLabel = "Optimum")
         {
             string gameVersion = GameVersion.ShortGameVersion;
             try
@@ -2428,7 +2576,7 @@ namespace OptiTime
                             continue;
 
                         harmony.Unpatch(method, HarmonyPatchType.All, harmony.Id);
-                        api.Logger.Warning("[OptiTime] Removed the patch on {0}.{1}: the method is not a verified vanilla body next to Optimum.", method.DeclaringType?.FullName, method.Name);
+                        api.Logger.Warning("[OptiTime] Removed the patch on {0}.{1}: the method is not a verified vanilla body next to {2}.", method.DeclaringType?.FullName, method.Name, hostLabel);
                     }
                     catch (Exception ex)
                     {
@@ -2438,7 +2586,7 @@ namespace OptiTime
             }
             catch (Exception ex)
             {
-                api.Logger.Warning("[OptiTime] The Optimum patch audit failed: " + ex.Message);
+                api.Logger.Warning("[OptiTime] The {0} patch audit failed: {1}", hostLabel, ex.Message);
             }
         }
 
