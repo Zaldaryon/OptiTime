@@ -198,6 +198,107 @@ namespace OptiTime.Tests
         }
 
         [Fact]
+        public void PostSkipPaths_RestoreVanillaGlStateAndLiquidDepthUnit4()
+        {
+            Type optType = AccessTools.TypeByName("OptiTime.SunMoonOptimization");
+            Assert.NotNull(optType);
+
+            MethodInfo setActive = AccessTools.Method(optType, "SetClientActive", new[] { typeof(bool) });
+            MethodInfo postPrefix = AccessTools.Method(optType, "OnRenderFrame3DPost_Prefix", new[] { typeof(SystemRenderSunMoon) });
+            MethodInfo setSkipHook = AccessTools.Method(optType, "SetPostSkipStateTestHook", new[] { typeof(System.Action<ClientMain>) });
+            MethodInfo resolveLiquidDepth = AccessTools.Method(optType, "ResolveLiquidDepthTextureId", new[] { typeof(List<FrameBufferRef>) });
+            FieldInfo unitField = AccessTools.Field(optType, "LiquidDepthTextureUnit");
+
+            Assert.NotNull(setActive);
+            Assert.NotNull(postPrefix);
+            Assert.NotNull(setSkipHook);
+            Assert.NotNull(resolveLiquidDepth);
+            Assert.NotNull(unitField);
+            Assert.Equal(4, (int)unitField.GetValue(null)!);
+
+            // Verify ResolveLiquidDepthTextureId handles null/short/zero/valid framebuffer lists.
+            Assert.Equal(0, (int)resolveLiquidDepth.Invoke(null, new object[] { null })!);
+            Assert.Equal(0, (int)resolveLiquidDepth.Invoke(null, new object[] { new List<FrameBufferRef>() })!);
+            var buffers = new List<FrameBufferRef>();
+            for (int i = 0; i <= (int)EnumFrameBuffer.LiquidDepth; i++)
+            {
+                buffers.Add(new FrameBufferRef { DepthTextureId = i == (int)EnumFrameBuffer.LiquidDepth ? 42 : i + 1 });
+            }
+            Assert.Equal(42, (int)resolveLiquidDepth.Invoke(null, new object[] { buffers })!);
+            buffers[(int)EnumFrameBuffer.LiquidDepth].DepthTextureId = 0;
+            Assert.Equal(0, (int)resolveLiquidDepth.Invoke(null, new object[] { buffers })!);
+
+            var gl = new FakeQueryBackend();
+            int skipRestores = 0;
+            int drawCalls = 0;
+
+            MethodInfo setTestHooks = AccessTools.Method(optType, "SetTestHooks");
+            Assert.NotNull(setTestHooks);
+            setTestHooks.Invoke(null, new object[]
+            {
+                (System.Action<int[]>)gl.GenQueries,
+                (System.Action<int[]>)gl.DeleteQueries,
+                (System.Func<int, bool>)gl.IsQueryAvailable,
+                (System.Func<int, int>)gl.GetQueryResult,
+                (System.Action<int>)gl.BeginQuery,
+                (System.Action)gl.EndQuery,
+                (System.Action<bool>)(_ => { }),
+                (System.Action<SystemRenderSunMoon, ClientMain, Matrix4>)((_, _, _) => drawCalls++),
+                (System.Action<ClientMain>)(_ => { })
+            });
+            setSkipHook.Invoke(null, new object[] { (System.Action<ClientMain>)(_ => skipRestores++) });
+            setActive.Invoke(null, new object[] { true });
+
+            SystemRenderSunMoon sunMoon = CreateSunMoon(
+                sunPos: new Vec3f(0f, 10f, -50f),
+                sunPosNorm: new Vec3f(0f, 0.196f, -0.98f),
+                withCamera: true);
+            var game = (ClientMain)GameField.GetValue(sunMoon)!;
+            var calendar = (ClientGameCalendar)GameWorldCalendarField.GetValue(game)!;
+
+            // Fill all 4 query slots (normal draw path does not invoke skip-restore).
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.False((bool)postPrefix.Invoke(null, new object[] { sunMoon })!);
+            }
+            Assert.Equal(4, drawCalls);
+            Assert.Equal(0, skipRestores);
+
+            // 1. Ring full skip path must restore post GL state + LiquidDepth unit 4.
+            Assert.False((bool)postPrefix.Invoke(null, new object[] { sunMoon })!);
+            Assert.Equal(4, drawCalls);
+            Assert.Equal(1, skipRestores);
+
+            // 2. Off-frustum skip path (looking away from sun) must restore post GL state + LiquidDepth unit 4.
+            calendar.SunPosition.Set(0f, 15f, 50f);
+            calendar.SunPositionNormalized.Set(0f, 0.287f, 0.958f);
+            Assert.False((bool)postPrefix.Invoke(null, new object[] { sunMoon })!);
+            Assert.Equal(4, drawCalls);
+            Assert.Equal(2, skipRestores);
+
+            // 3. Below-horizon skip path (nighttime) must restore post GL state + LiquidDepth unit 4.
+            calendar.SunPosition.Set(0f, -5f, -50f);
+            calendar.SunPositionNormalized.Set(0f, -0.1f, -0.99f);
+            Assert.False((bool)postPrefix.Invoke(null, new object[] { sunMoon })!);
+            Assert.Equal(4, drawCalls);
+            Assert.Equal(3, skipRestores);
+
+            // 4. Repeated off-frustum skips allocate zero bytes on the render thread.
+            calendar.SunPosition.Set(0f, 15f, 50f);
+            calendar.SunPositionNormalized.Set(0f, 0.287f, 0.958f);
+            var invokePost = (System.Func<SystemRenderSunMoon, bool>)Delegate.CreateDelegate(
+                typeof(System.Func<SystemRenderSunMoon, bool>), postPrefix);
+            _ = invokePost(sunMoon);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                _ = invokePost(sunMoon);
+            }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, allocAfter - allocBefore);
+        }
+
+        [Fact]
         public void ClipFrustumTestAndScratchMath_MatchVanillaWithZeroAllocations()
         {
             Type optType = AccessTools.TypeByName("OptiTime.SunMoonOptimization");

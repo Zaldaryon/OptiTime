@@ -26,6 +26,7 @@ namespace OptiTime
         private const float SunSpecularSampleDivisor = 1500f;
         private const float MaxMoonProximityFactor = 0.2f;
         private const double ClipMargin = 1.002;
+        internal const int LiquidDepthTextureUnit = 4;
 
         private const int OutLeft = 1 << 0;
         private const int OutRight = 1 << 1;
@@ -65,6 +66,7 @@ namespace OptiTime
         private static System.Action<bool> testSetColorMask;
         private static System.Action<SystemRenderSunMoon, ClientMain, Matrix4> testRenderOcclusionQuad;
         private static System.Action<ClientMain> testRestoreDepthMask;
+        private static System.Action<ClientMain> testRestorePostSkipState;
 
         static SunMoonOptimization()
         {
@@ -117,6 +119,11 @@ namespace OptiTime
             testRestoreDepthMask = restoreDepthMask;
         }
 
+        internal static void SetPostSkipStateTestHook(System.Action<ClientMain> restorePostSkipState)
+        {
+            testRestorePostSkipState = restorePostSkipState;
+        }
+
         public static void Cleanup()
         {
             clientActive = false;
@@ -161,6 +168,7 @@ namespace OptiTime
             testSetColorMask = null;
             testRenderOcclusionQuad = null;
             testRestoreDepthMask = null;
+            testRestorePostSkipState = null;
         }
 
         public static bool OnRenderFrame3DPost_Prefix(SystemRenderSunMoon __instance)
@@ -205,6 +213,7 @@ namespace OptiTime
             if (sunPositionNormalized != null && sunPositionNormalized.Y < SunHorizonCutoff)
             {
                 targetSunSpecRef(__instance) = 0f;
+                RestorePostSkipState(game);
                 return false;
             }
 
@@ -240,6 +249,7 @@ namespace OptiTime
                     if (IsQuadOutsideClipFrustum(state.mvpScratch, imageSize))
                     {
                         targetSunSpecRef(__instance) = 0f;
+                        RestorePostSkipState(game);
                         return false;
                     }
                 }
@@ -253,6 +263,7 @@ namespace OptiTime
 
             if (state.inFlightCount >= QueryRingSize)
             {
+                RestorePostSkipState(game);
                 return false;
             }
 
@@ -391,6 +402,9 @@ namespace OptiTime
 
             if (!drawSun && !drawMoon)
             {
+                platform.GlDisableCullFace();
+                platform.GlToggleBlend(on: false);
+                platform.GlEnableDepthTest();
                 return false;
             }
 
@@ -864,6 +878,54 @@ namespace OptiTime
             }
 
             game.Platform?.GlDepthMask(flag: true);
+        }
+
+        internal static int ResolveLiquidDepthTextureId(List<FrameBufferRef> frameBuffers)
+        {
+            const int liquidDepthIndex = (int)EnumFrameBuffer.LiquidDepth;
+            if (frameBuffers == null || frameBuffers.Count <= liquidDepthIndex)
+            {
+                return 0;
+            }
+
+            FrameBufferRef liquidDepthFb = frameBuffers[liquidDepthIndex];
+            return liquidDepthFb != null && liquidDepthFb.DepthTextureId > 0
+                ? liquidDepthFb.DepthTextureId
+                : 0;
+        }
+
+        private static void RestorePostSkipState(ClientMain game)
+        {
+            if (testRestorePostSkipState != null)
+            {
+                testRestorePostSkipState(game);
+                return;
+            }
+
+            ClientPlatformAbstract platform = game.Platform;
+            if (platform == null)
+            {
+                return;
+            }
+
+            // Match vanilla OnRenderFrame3DPost exit GL state and texture unit 4 binding:
+            // vanilla ShaderPrograms.Standard.Use() binds EnumFrameBuffer.LiquidDepth onto unit 4
+            // (underwatereffects.fsh), and SystemRenderOITLayers.BeforeOIT points cloudvolumetric's
+            // liquidDepth sampler at unit 4 without rebinding the texture. Mods that draw on unit 4
+            // during Opaque (such as deferred lighting passes) otherwise leave their own depth
+            // texture on unit 4 whenever the sun occlusion query is skipped.
+            platform.GlEnableDepthTest();
+            platform.GlToggleBlend(on: true);
+            platform.GlDisableCullFace();
+            platform.GlDepthMask(flag: true);
+
+            int liquidDepthTextureId = ResolveLiquidDepthTextureId(platform.FrameBuffers);
+            if (liquidDepthTextureId > 0)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0 + LiquidDepthTextureUnit);
+                GL.BindTexture(TextureTarget.Texture2D, liquidDepthTextureId);
+                GL.ActiveTexture(TextureUnit.Texture0);
+            }
         }
 
         private sealed class SunMoonState
